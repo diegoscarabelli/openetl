@@ -862,7 +862,7 @@ def _upsert_values(
             # order for the INSERT, INSERT_IGNORE, and plain-UPSERT paths.
             #
             # Caveat: UPSERT + `latest_check_column` or `only_if_greater` may
-            # emit fewer rows than the input chunk — when the WHERE clause on
+            # emit fewer rows than the input chunk: when the WHERE clause on
             # the DO UPDATE blocks an update, PostgreSQL treats the conflict
             # as DO NOTHING and emits no RETURNING row for that input. Callers
             # in this regime must reconcile by conflict-key value, not by

@@ -27,7 +27,7 @@ from dags.lib.sql_utils import make_base, fkey
 # Use the same metadata instance to ensure foreign key relationships work.
 _shared_metadata = MetaData()
 
-# Set update_ts for models that allow record updates.
+# UpsertBase adds update_ts, for models that record when a row last changed.
 InsertBase = make_base(schema="garmin", metadata=_shared_metadata)
 UpsertBase = make_base(
     schema="garmin", include_update_ts=True, metadata=_shared_metadata
