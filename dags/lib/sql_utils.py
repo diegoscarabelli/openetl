@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, Type
 
 from psycopg2 import sql
-from sqlalchemy import create_engine, DateTime, ForeignKey, MetaData
+from sqlalchemy import create_engine, DateTime, ForeignKey, func, MetaData
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import (
@@ -374,6 +374,7 @@ def upsert_model_instances(
     on_conflict_update: bool = False,
     latest_check_column: str = None,
     latest_check_inclusive: bool = False,
+    only_if_greater: Optional[List[str]] = None,
     returning_columns: Optional[List[str]] = None,
     chunk_size: int = 10_000,
 ) -> Optional[List[Any]]:
@@ -409,6 +410,14 @@ def upsert_model_instances(
     :param latest_check_inclusive: If True, use >= comparison for
         ``latest_check_column`` instead of >. Defaults to False (strict greater
         than).
+    :param only_if_greater: Column **keys** (Python attribute names, matching
+        ``Column.key``) whose incoming sum must exceed the stored sum for the
+        conflict update to apply. NULL counts as 0. Use it for interval totals
+        that only grow. Input rows that share a conflict key are first collapsed
+        to the one with the largest total. Requires ``on_conflict_update=True``
+        and cannot be combined with ``latest_check_column``. With
+        ``returning_columns`` it follows the same result-shape contract as
+        ``latest_check_column``.
     :param returning_columns: Column **keys** (Python attribute names, matching
         ``Column.key``) to return via RETURNING. Must be a non-empty list of
         valid model column keys. If None, no RETURNING is issued and the
@@ -419,12 +428,12 @@ def upsert_model_instances(
         - INSERT (no conflict_columns), INSERT_IGNORE, plain UPSERT: result
           contains exactly one entry per input row in input order
           (position-aligned).
-        - UPSERT + ``latest_check_column``: NOT position-aligned. Conflicted
-          rows whose incoming value fails the latest-check ``WHERE`` clause
-          produce no ``RETURNING`` row (PostgreSQL treats the conflict as DO
-          NOTHING in that case), so the result list is SHORTER than the input
-          list. Callers in this regime must reconcile rows by their
-          conflict-key values, not by index.
+        - UPSERT + ``latest_check_column`` or ``only_if_greater``: NOT
+          position-aligned. Conflicted rows whose incoming value fails the
+          ``WHERE`` clause produce no ``RETURNING`` row (PostgreSQL treats the
+          conflict as DO NOTHING in that case), so the result list is SHORTER
+          than the input list. Callers in this regime must reconcile rows by
+          their conflict-key values, not by index.
 
         Operational side effect (INSERT_IGNORE + returning_columns only): the
         helper rewrites internally as a no-op ``ON CONFLICT DO UPDATE SET
@@ -465,6 +474,7 @@ def upsert_model_instances(
         on_conflict_update=on_conflict_update,
         latest_check_column=latest_check_column,
         latest_check_inclusive=latest_check_inclusive,
+        only_if_greater=only_if_greater,
         returning_columns=returning_columns,
         chunk_size=chunk_size,
     )
@@ -473,6 +483,39 @@ def upsert_model_instances(
         return None
 
     return [model(**result) for result in results]
+
+
+def _keep_greatest_per_key(
+    values: List[dict], key_columns: List[str], total_columns: List[str]
+) -> List[dict]:
+    """
+    Keep one row per key: the one whose total over ``total_columns`` is largest.
+
+    NULL counts as 0. On a tie the first row wins, as a strict greater-than gate applied
+    row by row would keep it. Each kept row stays at the position of the first row with
+    its key.
+
+    :param values: Rows as dictionaries keyed by column key.
+    :param key_columns: Column keys forming the conflict key.
+    :param total_columns: Column keys whose values are summed into the total.
+    :return: Rows with unique keys.
+    """
+
+    def total(row: dict) -> float:
+        """
+        Sum ``total_columns`` of one row, NULL as 0.
+
+        :param row: Row as a dictionary keyed by column key.
+        :return: The row's total.
+        """
+        return sum(row.get(col) or 0 for col in total_columns)
+
+    kept: Dict[tuple, dict] = {}
+    for row in values:
+        key = tuple(row.get(col) for col in key_columns)
+        if key not in kept or total(row) > total(kept[key]):
+            kept[key] = row
+    return list(kept.values())
 
 
 def _upsert_values(
@@ -484,6 +527,7 @@ def _upsert_values(
     on_conflict_update: bool = False,
     latest_check_column: str = None,
     latest_check_inclusive: bool = False,
+    only_if_greater: Optional[List[str]] = None,
     returning_columns: Optional[List[str]] = None,
     chunk_size: int = 10_000,
 ) -> Optional[List[Dict[str, Any]]]:
@@ -520,6 +564,14 @@ def _upsert_values(
     :param latest_check_inclusive: If True, use >= comparison for
         ``latest_check_column`` instead of >. Defaults to False (strict greater
         than).
+    :param only_if_greater: Column **keys** (Python attribute names, matching
+        ``Column.key``) whose incoming sum must exceed the stored sum for the
+        conflict update to apply. NULL counts as 0. Use it for interval totals
+        that only grow. Input rows that share a conflict key are first collapsed
+        to the one with the largest total. Requires ``on_conflict_update=True``
+        and cannot be combined with ``latest_check_column``. With
+        ``returning_columns`` it follows the same result-shape contract as
+        ``latest_check_column``.
     :param returning_columns: Column **keys** (Python attribute names, matching
         ``Column.key``) to return via RETURNING. Must be a non-empty list of
         valid model column keys.
@@ -528,11 +580,11 @@ def _upsert_values(
 
         - INSERT, INSERT_IGNORE, plain UPSERT: one row per input row in input
           order (position-aligned).
-        - UPSERT + ``latest_check_column``: NOT position-aligned. When the
-          latest-check ``WHERE`` clause prevents the update, PostgreSQL treats
-          the conflict as DO NOTHING and emits no ``RETURNING`` row, so the
-          result list is shorter than the input list. Reconcile by
-          conflict-key value, not by index.
+        - UPSERT + ``latest_check_column`` or ``only_if_greater``: NOT
+          position-aligned. When the ``WHERE`` clause prevents the update,
+          PostgreSQL treats the conflict as DO NOTHING and emits no
+          ``RETURNING`` row, so the result list is shorter than the input
+          list. Reconcile by conflict-key value, not by index.
 
         For INSERT_IGNORE the helper internally rewrites the statement using
         a no-op ``DO UPDATE`` (assigning a conflict column to itself) so
@@ -614,6 +666,23 @@ def _upsert_values(
             f"{model.__name__}: {latest_check_column!r}. Valid column keys: "
             f"{sorted(model_columns)}"
         )
+    if only_if_greater is not None:
+        if not only_if_greater:
+            raise ValueError(
+                "`only_if_greater` must be a non-empty list when provided."
+            )
+        unknown_greater = [c for c in only_if_greater if c not in model_columns]
+        if unknown_greater:
+            raise ValueError(
+                f"`only_if_greater` references column key(s) not present on "
+                f"{model.__name__}: {unknown_greater}. Valid column keys: "
+                f"{sorted(model_columns)}"
+            )
+        if query_type != QueryType.UPSERT or latest_check_column is not None:
+            raise ValueError(
+                "`only_if_greater` requires `on_conflict_update=True` and no "
+                "`latest_check_column`."
+            )
     if returning_columns is not None:
         if not returning_columns:
             raise ValueError(
@@ -634,6 +703,15 @@ def _upsert_values(
                 f"{dup_returning}. Duplicate column labels in RETURNING would "
                 f"silently collide in the result dict."
             )
+
+    if only_if_greater:
+        # PostgreSQL rejects an ON CONFLICT DO UPDATE statement that touches the
+        # same row twice, which the DO NOTHING path tolerated. Collapse rows
+        # that share a conflict key to the one with the largest total, the
+        # result the gate would reach if they were applied one by one.
+        values = _keep_greatest_per_key(
+            values, [name_to_key[c] for c in conflict_columns], only_if_greater
+        )
 
     returned_values: List[Dict[str, Any]] = []
 
@@ -695,6 +773,16 @@ def _upsert_values(
                     excluded_col >= existing_col
                     if latest_check_inclusive
                     else excluded_col > existing_col
+                )
+            elif only_if_greater:
+                # Interval totals only grow: replace the stored row only when
+                # the incoming total is larger. NULL counts as 0, so a NULL or
+                # zero total never replaces a stored one.
+                where_clause = sum(
+                    func.coalesce(insert_stmt.excluded[col], 0)
+                    for col in only_if_greater
+                ) > sum(
+                    func.coalesce(getattr(model, col), 0) for col in only_if_greater
                 )
             else:
                 where_clause = None
@@ -773,11 +861,12 @@ def _upsert_values(
             # DO UPDATE trick). The result is one row per input row in input
             # order for the INSERT, INSERT_IGNORE, and plain-UPSERT paths.
             #
-            # Caveat: UPSERT + `latest_check_column` may emit fewer rows than
-            # the input chunk — when the WHERE clause on the DO UPDATE blocks
-            # an update, PostgreSQL treats the conflict as DO NOTHING and
-            # emits no RETURNING row for that input. Callers in this regime
-            # must reconcile by conflict-key value, not by index.
+            # Caveat: UPSERT + `latest_check_column` or `only_if_greater` may
+            # emit fewer rows than the input chunk — when the WHERE clause on
+            # the DO UPDATE blocks an update, PostgreSQL treats the conflict
+            # as DO NOTHING and emits no RETURNING row for that input. Callers
+            # in this regime must reconcile by conflict-key value, not by
+            # index.
             returned_values.extend([row._asdict() for row in result.fetchall()])
 
     return returned_values if returning_columns else None

@@ -1683,7 +1683,8 @@ class TestGarminProcessor:
         assert len(model_instances) == 4  # 4 step measurements
         assert all(isinstance(m, Steps) for m in model_instances)
         assert kwargs["conflict_columns"] == ["user_id", "timestamp"]
-        assert kwargs["on_conflict_update"] is False
+        assert kwargs["on_conflict_update"] is True
+        assert kwargs["only_if_greater"] == ["value"]
         # Check first steps record.
         first_record = model_instances[0]
         assert first_record.user_id == 1
@@ -3476,7 +3477,8 @@ class TestGarminProcessor:
         intensity_call = mock_upsert.call_args_list[0]
         assert intensity_call[1]["session"] == mock_session
         assert intensity_call[1]["conflict_columns"] == ["user_id", "timestamp"]
-        assert intensity_call[1]["on_conflict_update"] is False
+        assert intensity_call[1]["on_conflict_update"] is True
+        assert intensity_call[1]["only_if_greater"] == ["value"]
         assert len(intensity_call[1]["model_instances"]) == 6
 
         # Second call should be training load.
@@ -3836,7 +3838,8 @@ class TestGarminProcessor:
         call_args = mock_upsert.call_args
         assert call_args[1]["session"] == mock_session
         assert call_args[1]["conflict_columns"] == ["user_id", "timestamp"]
-        assert call_args[1]["on_conflict_update"] is False
+        assert call_args[1]["on_conflict_update"] is True
+        assert call_args[1]["only_if_greater"] == ["ascended", "descended"]
         assert len(call_args[1]["model_instances"]) == 4
 
         # Verify floors data in model instances.

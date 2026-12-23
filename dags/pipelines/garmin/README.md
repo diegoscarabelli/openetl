@@ -408,7 +408,7 @@ The system processes 13 different JSON data types from [`GARMIN_DATA_REGISTRY`](
 **Steps Processing** ([`_process_steps`](process.py#_process_steps))
 * **JSON file structure**: Array of step interval objects containing `startGMT`, `endGMT`, `steps` count, `pushes` count, and activity level classification (`primaryActivityLevel`).
 * **Target table**: `garmin.steps` (hypertable).
-* **Database method**: [`upsert_model_instances`](../../lib/sql_utils.py#upsert_model_instances) with `on_conflict_update=False` (insert-only logic) and `["user_id", "timestamp"]` conflict columns. When reprocessing, duplicates are ignored, existing data unchanged.
+* **Database method**: [`upsert_model_instances`](../../lib/sql_utils.py#upsert_model_instances) with `on_conflict_update=True`, `only_if_greater=["value"]` and `["user_id", "timestamp"]` conflict columns. Each row is a 15-minute interval total, and an interval read before it ended, or before the watch fully synced, holds a partial total. When reprocessing, a stored interval is replaced only by a larger total; a smaller or zero total never replaces it.
 * **Data processing**: Extracts from `summaryDTO` section, processes 15-minute intervals with step counts and activity levels. Creates timezone-aware timestamp objects from `endGMT` and adds `user_id` foreign key reference.
 * **Data excluded**: All fields outside `summaryDTO` section ignored.
 
@@ -422,14 +422,14 @@ The system processes 13 different JSON data types from [`GARMIN_DATA_REGISTRY`](
 **Intensity Minutes Processing** ([`_process_intensity_minutes`](process.py#_process_intensity_minutes))
 * **JSON file structure**: Root object containing weekly/daily aggregate metrics (moderate/vigorous minutes, goals) and `wellnessIntensityDtoList` array with time-series intensity data.
 * **Target tables**: `garmin.intensity_minutes` (hypertable), `training_load`.
-* **Database method**: [`upsert_model_instances`](../../lib/sql_utils.py#upsert_model_instances) with `on_conflict_update=False` (insert-only logic) for `intensity_minutes` using `["user_id", "timestamp"]` conflict columns, `on_conflict_update=True` (update logic) for `training_load` using `["user_id", "date"]` conflict columns. Multiple functions contribute to `training_load` records (this function contributes intensity minutes data, Training Status processing contributes balance and ACWR data). When reprocessing, intensity minutes duplicates ignored, training load data updated except `user_id`, `date`.
+* **Database method**: [`upsert_model_instances`](../../lib/sql_utils.py#upsert_model_instances) with `on_conflict_update=True` and `only_if_greater=["value"]` for `intensity_minutes` using `["user_id", "timestamp"]` conflict columns (a stored 15-minute interval total is replaced only by a larger one, as for steps), `on_conflict_update=True` (update logic) for `training_load` using `["user_id", "date"]` conflict columns. Multiple functions contribute to `training_load` records (this function contributes intensity minutes data, Training Status processing contributes balance and ACWR data). When reprocessing, training load data is updated except `user_id`, `date`.
 * **Data processing**: Extracts from `wellnessIntensityDtoList` time-series and aggregate intensity data.
 * **Dual processing**: Time-series data to intensity_minutes table, aggregate data to training_load table. Adds `user_id` foreign key reference and parses calendar date for training_load records.
 
 **Floors Processing** ([`_process_floors`](process.py#_process_floors))
 * **JSON file structure**: Root object containing metadata (timestamps) with `floorsValueDescriptorDTOList` describing array structure and `floorsValuesList` containing 15-minute interval floor ascent/descent data.
 * **Target table**: `garmin.floors` (hypertable).
-* **Database method**: [`upsert_model_instances`](../../lib/sql_utils.py#upsert_model_instances) with `on_conflict_update=False` (insert-only logic) and `["user_id", "timestamp"]` conflict columns. When reprocessing, duplicates are ignored, existing data unchanged.
+* **Database method**: [`upsert_model_instances`](../../lib/sql_utils.py#upsert_model_instances) with `on_conflict_update=True`, `only_if_greater=["ascended", "descended"]` and `["user_id", "timestamp"]` conflict columns. When reprocessing, a stored 15-minute interval is replaced only when the new `ascended + descended` total is larger, as for steps.
 * **Data processing**: Extracts floors ascended/descended from 15-minute interval time-series arrays. Creates timezone-aware timestamp objects from `endTimeGMT` and adds `user_id` foreign key reference.
 * **Data excluded**: Aggregate floor counts and non time-series fields ignored.
 
