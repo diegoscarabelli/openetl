@@ -12,7 +12,7 @@ import re
 from collections import OrderedDict
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple, TypeVar
 
 import fitdecode
 from sqlalchemy import and_, delete, select, text
@@ -158,6 +158,45 @@ _FIT_SESSION_POSITION_PAIR_METRICS = [
     "avg_cadence_position",
     "max_cadence_position",
 ]
+
+_RowT = TypeVar("_RowT")
+
+
+def _coalesce_by_key(
+    rows: List[_RowT],
+    key: Callable[[_RowT], Hashable],
+    label: str,
+    key_desc: str,
+    activity_id: int,
+    file_path: Path,
+) -> List[_RowT]:
+    """
+    Drop rows that share a primary key, keeping the last one seen.
+
+    A flush of rows that share a primary key fails the whole batch. Some devices emit
+    such duplicates (repeated record frames, or one lap message that lists the same
+    field twice), so they are coalesced before insert. Each kept row stays at the
+    position of the first row with its key. A warning names the activity and file when
+    any row is dropped.
+
+    :param rows: Rows to insert, in parse order.
+    :param key: Function that returns a row's primary key within the activity.
+    :param label: Row kind for the warning (e.g. ``"lap"``).
+    :param key_desc: Plain description of the key for the warning.
+    :param activity_id: Activity primary key, used in the warning only.
+    :param file_path: Source file path, used in the warning only.
+    :return: Rows with unique keys, last value wins.
+    """
+    rows_by_key: Dict[Hashable, _RowT] = {}
+    for row in rows:
+        rows_by_key[key(row)] = row
+    deduped_count = len(rows) - len(rows_by_key)
+    if deduped_count > 0:
+        LOGGER.warning(
+            f"⚠️ Coalesced {deduped_count} duplicate {label} row(s) for "
+            f"activity_id={activity_id} from {file_path.name} ({key_desc})."
+        )
+    return list(rows_by_key.values())
 
 
 class GarminProcessor(Processor):
@@ -2443,7 +2482,8 @@ class GarminProcessor(Processor):
                 session=session,
                 model_instances=steps_records,
                 conflict_columns=["user_id", "timestamp"],
-                on_conflict_update=False,
+                on_conflict_update=True,
+                only_if_greater=["value"],
             )
             LOGGER.info(f"Processed {len(steps_records)} steps records.")
         else:
@@ -3185,9 +3225,11 @@ class GarminProcessor(Processor):
         (per-length pool swim data), event frames (gear/timer/etc.), and hrv
         frames (beat-to-beat R-R intervals). All of these use delete+insert for
         idempotent reprocessing: existing rows for the activity are deleted
-        before inserting fresh data. FIT `session`-message metrics (advanced
-        cycling pedal dynamics, mechanical work, subjective effort) are upserted
-        into `supplemental_activity_metric` via `_persist_fit_session_metrics`.
+        before inserting fresh data. Time-series, split and lap rows that share a
+        primary key are coalesced first (last value wins). FIT `session`-message
+        metrics (advanced cycling pedal dynamics, mechanical work, subjective
+        effort) are upserted into `supplemental_activity_metric` via
+        `_persist_fit_session_metrics`.
 
         :param file_path: Path to the FIT file.
         :param session: SQLAlchemy Session object.
@@ -3658,17 +3700,14 @@ class GarminProcessor(Processor):
             # corrupted writes, etc.). Coalesce by (timestamp, name)
             # keeping the last seen value so the unique constraint
             # (activity_id, timestamp, name) is never violated.
-            ts_metrics_by_key: Dict = {}
-            for m in ts_metrics:
-                ts_metrics_by_key[(m.timestamp, m.name)] = m
-            deduped_count = len(ts_metrics) - len(ts_metrics_by_key)
-            if deduped_count > 0:
-                LOGGER.warning(
-                    f"⚠️ Coalesced {deduped_count} duplicate time-series "
-                    f"row(s) for activity_id={activity_id} from "
-                    f"{file_path.name} (same timestamp + metric name)."
-                )
-            ts_metrics = list(ts_metrics_by_key.values())
+            ts_metrics = _coalesce_by_key(
+                ts_metrics,
+                key=lambda m: (m.timestamp, m.name),
+                label="time-series",
+                key_desc="same timestamp + metric name",
+                activity_id=activity_id,
+                file_path=file_path,
+            )
 
             session.add_all(ts_metrics)
             LOGGER.info(f"Processed {len(ts_metrics)} time-series records.")
@@ -3678,12 +3717,33 @@ class GarminProcessor(Processor):
         existing_activity.ts_data_available = bool(ts_metrics)
 
         if split_metrics:
+            # Coalesce duplicate (split_idx, name) entries: a split message can
+            # list the same field twice.
+            split_metrics = _coalesce_by_key(
+                split_metrics,
+                key=lambda m: (m.split_idx, m.name),
+                label="split",
+                key_desc="same split index + metric name",
+                activity_id=activity_id,
+                file_path=file_path,
+            )
             session.add_all(split_metrics)
             LOGGER.info(f"Processed {len(split_metrics)} split records.")
         else:
             LOGGER.warning("⚠️ No split data found.")
 
         if lap_metrics:
+            # Coalesce duplicate (lap_idx, name) entries: some devices (e.g. the
+            # Garmin Cirqa band) write one lap message that lists the same field
+            # twice.
+            lap_metrics = _coalesce_by_key(
+                lap_metrics,
+                key=lambda m: (m.lap_idx, m.name),
+                label="lap",
+                key_desc="same lap index + metric name",
+                activity_id=activity_id,
+                file_path=file_path,
+            )
             session.add_all(lap_metrics)
             LOGGER.info(f"Processed {len(lap_metrics)} lap records.")
         else:
