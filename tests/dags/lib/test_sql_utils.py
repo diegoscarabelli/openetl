@@ -1079,6 +1079,178 @@ class TestUpsertModelInstances:
         )  # update_ts should be newer.
 
 
+class _IntervalBase(DeclarativeBase):
+    """
+    Declarative base for the ``only_if_greater`` test table.
+    """
+
+
+class _IntervalTotal(_IntervalBase):
+    """
+    Temporary test model for an interval total split over two columns.
+    """
+
+    __tablename__ = "interval_total_temp"
+    id = Column(Integer, primary_key=True)
+    up = Column(Integer)
+    down = Column(Integer)
+    note = Column(String)
+
+
+class TestOnlyIfGreater:
+    """
+    Tests for the ``only_if_greater`` conflict-update gate of ``_upsert_values``.
+    """
+
+    @pytest.fixture
+    def interval_session(self, db_session):
+        """
+        Create the temporary interval table for one test.
+
+        :param db_session: SQLAlchemy session fixture.
+        :return: The same session, with the temporary table created.
+        """
+        db_session.execute(
+            text(
+                "CREATE TEMP TABLE interval_total_temp ("
+                " id INTEGER PRIMARY KEY,"
+                " up INTEGER,"
+                " down INTEGER,"
+                " note TEXT)"
+            )
+        )
+        return db_session
+
+    @staticmethod
+    def _upsert(session, up, down, note, **kwargs):
+        """
+        Upsert one interval row with id 1, gated on ``up + down``.
+
+        :param session: SQLAlchemy session.
+        :param up: First total column.
+        :param down: Second total column.
+        :param note: Marker that shows whether the row was replaced.
+        :param kwargs: Extra ``_upsert_values`` arguments.
+        :return: The ``_upsert_values`` result.
+        """
+        result = _upsert_values(
+            _IntervalTotal,
+            [{"id": 1, "up": up, "down": down, "note": note}],
+            session,
+            conflict_columns=["id"],
+            on_conflict_update=True,
+            only_if_greater=["up", "down"],
+            **kwargs,
+        )
+        session.commit()
+        return result
+
+    @staticmethod
+    def _stored(session):
+        """
+        Read the stored interval row.
+
+        :param session: SQLAlchemy session.
+        :return: Tuple of ``(up, down, note)``.
+        """
+        row = session.execute(select(_IntervalTotal)).scalars().one()
+        return row.up, row.down, row.note
+
+    def test_only_larger_sum_replaces_stored_row(self, interval_session):
+        """
+        A larger sum replaces the row; an equal, smaller, zero or NULL sum does not.
+        """
+        session = interval_session
+        self._upsert(session, 1, 0, "partial")
+        assert self._stored(session) == (1, 0, "partial")
+
+        self._upsert(session, 2, 1, "final")
+        assert self._stored(session) == (2, 1, "final")
+
+        for up, down, note in [(3, 0, "equal"), (1, 1, "smaller"), (0, 0, "zero")]:
+            self._upsert(session, up, down, note)
+            assert self._stored(session) == (2, 1, "final")
+
+        self._upsert(session, None, None, "null")
+        assert self._stored(session) == (2, 1, "final")
+
+    def test_stored_null_counts_as_zero(self, interval_session):
+        """
+        A stored NULL counts as 0, so any positive total replaces it.
+        """
+        session = interval_session
+        self._upsert(session, None, None, "null")
+        self._upsert(session, 0, 1, "one")
+        assert self._stored(session) == (0, 1, "one")
+
+    def test_same_key_twice_in_one_call_keeps_largest(self, interval_session):
+        """
+        Rows that share a key in one call collapse to the largest total, because
+        PostgreSQL rejects a DO UPDATE that touches the same row twice.
+        """
+        session = interval_session
+        _upsert_values(
+            _IntervalTotal,
+            [
+                {"id": 1, "up": 1, "down": 0, "note": "partial"},
+                {"id": 1, "up": 2, "down": 1, "note": "final"},
+                {"id": 1, "up": 3, "down": 0, "note": "tie"},
+                {"id": 1, "up": None, "down": None, "note": "null"},
+            ],
+            session,
+            conflict_columns=["id"],
+            on_conflict_update=True,
+            only_if_greater=["up", "down"],
+        )
+        session.commit()
+        assert self._stored(session) == (2, 1, "final")
+
+    def test_returning_skips_rows_not_replaced(self, interval_session):
+        """
+        With ``returning_columns``, a row the gate keeps produces no RETURNING row, as
+        with ``latest_check_column``.
+        """
+        session = interval_session
+        assert self._upsert(session, 2, 0, "a", returning_columns=["note"]) == [
+            {"note": "a"}
+        ]
+        assert self._upsert(session, 1, 0, "b", returning_columns=["note"]) == []
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({"only_if_greater": []}, "non-empty"),
+            ({"only_if_greater": ["nope"]}, "not present"),
+            (
+                {"only_if_greater": ["up"], "on_conflict_update": False},
+                "requires",
+            ),
+            (
+                {"only_if_greater": ["up"], "latest_check_column": "down"},
+                "requires",
+            ),
+        ],
+    )
+    def test_invalid_arguments_raise(self, interval_session, kwargs, message):
+        """
+        Invalid ``only_if_greater`` arguments fail before anything is written.
+
+        :param interval_session: Session with the temporary table.
+        :param kwargs: Arguments under test.
+        :param message: Expected error message fragment.
+        """
+        arguments = {"conflict_columns": ["id"], "on_conflict_update": True}
+        arguments.update(kwargs)
+        with pytest.raises(ValueError, match=message):
+            _upsert_values(
+                _IntervalTotal,
+                [{"id": 1, "up": 1, "down": 0, "note": "x"}],
+                interval_session,
+                **arguments,
+            )
+        assert interval_session.execute(select(_IntervalTotal)).first() is None
+
+
 class TestChunkedUpsert:
     """
     Tests for multi-chunk execution in _upsert_values().

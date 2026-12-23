@@ -30,6 +30,8 @@ from dags.pipelines.garmin.process import GarminProcessor
 from dags.pipelines.garmin.sqla_models import (
     Acclimation,
     Activity,
+    ActivityLapMetric,
+    ActivitySplitMetric,
     BodyBattery,
     BodyComposition,
     BreathingDisruption,
@@ -1683,7 +1685,8 @@ class TestGarminProcessor:
         assert len(model_instances) == 4  # 4 step measurements
         assert all(isinstance(m, Steps) for m in model_instances)
         assert kwargs["conflict_columns"] == ["user_id", "timestamp"]
-        assert kwargs["on_conflict_update"] is False
+        assert kwargs["on_conflict_update"] is True
+        assert kwargs["only_if_greater"] == ["value"]
         # Check first steps record.
         first_record = model_instances[0]
         assert first_record.user_id == 1
@@ -3476,7 +3479,8 @@ class TestGarminProcessor:
         intensity_call = mock_upsert.call_args_list[0]
         assert intensity_call[1]["session"] == mock_session
         assert intensity_call[1]["conflict_columns"] == ["user_id", "timestamp"]
-        assert intensity_call[1]["on_conflict_update"] is False
+        assert intensity_call[1]["on_conflict_update"] is True
+        assert intensity_call[1]["only_if_greater"] == ["value"]
         assert len(intensity_call[1]["model_instances"]) == 6
 
         # Second call should be training load.
@@ -3836,7 +3840,8 @@ class TestGarminProcessor:
         call_args = mock_upsert.call_args
         assert call_args[1]["session"] == mock_session
         assert call_args[1]["conflict_columns"] == ["user_id", "timestamp"]
-        assert call_args[1]["on_conflict_update"] is False
+        assert call_args[1]["on_conflict_update"] is True
+        assert call_args[1]["only_if_greater"] == ["ascended", "descended"]
         assert len(call_args[1]["model_instances"]) == 4
 
         # Verify floors data in model instances.
@@ -8252,3 +8257,171 @@ class TestProcessFitSubSecond:
         ts_metrics = mock_session.add_all.call_args[0][0]
         assert len(ts_metrics) == 1
         assert ts_metrics[0].value == 152.0
+
+
+class TestProcessFitDuplicateLapSplitFields:
+    """
+    Cover coalescing of a lap or split message that lists the same field twice.
+
+    Some devices (e.g. the Garmin Cirqa band) write one lap message with
+    ``enhanced_avg_speed`` and ``enhanced_max_speed`` twice. Both copies used to be
+    flushed together and fail the primary key, quarantining the whole FileSet.
+    """
+
+    ACTIVITY_ID = 12345
+
+    @pytest.fixture
+    def fit_file(self) -> Path:
+        """
+        Create a dummy FIT file named for ``ACTIVITY_ID``.
+
+        :return: Path to the dummy FIT file.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            path = (
+                Path(td)
+                / f"15007510_ACTIVITY_{self.ACTIVITY_ID}_2025-08-07T12:00:00Z.fit"
+            )
+            path.write_bytes(b"dummy fit data")
+            yield path
+
+    @staticmethod
+    def _field(name: str, value: float, units: str = None) -> MagicMock:
+        """
+        Build a mocked FIT field.
+
+        :param name: Field name.
+        :param value: Field value.
+        :param units: Field units.
+        :return: Mocked FIT field.
+        """
+        field = MagicMock()
+        field.name = name
+        field.value = value
+        field.units = units
+        return field
+
+    @staticmethod
+    def _frame(name: str, fields: List[MagicMock]) -> MagicMock:
+        """
+        Build a mocked FIT data frame.
+
+        :param name: Frame (message) name, e.g. ``"lap"``.
+        :param fields: Mocked fields of the frame.
+        :return: Mocked FIT data frame.
+        """
+        frame = MagicMock()
+        frame.frame_type = 4
+        frame.name = name
+        frame.fields = fields
+        return frame
+
+    def _process(self, frames: List[MagicMock], fit_file: Path) -> MagicMock:
+        """
+        Run ``_process_fit_file`` on mocked frames against a mocked activity.
+
+        :param frames: Mocked FIT data frames.
+        :param fit_file: Path to the dummy FIT file.
+        :return: The mocked session, holding the ``add_all`` calls.
+        """
+        session = MagicMock()
+        session.execute.return_value.scalar_one_or_none.return_value = None
+        activity = MagicMock()
+        activity.activity_id = self.ACTIVITY_ID
+        session.execute.return_value.scalars.return_value.first.return_value = activity
+        reader = MagicMock()
+        reader.__enter__.return_value = frames
+        with patch("fitdecode.FitReader", return_value=reader):
+            with patch("fitdecode.FIT_FRAME_DATA", 4):
+                _make_test_processor()._process_fit_file(fit_file, session)
+        return session
+
+    @staticmethod
+    def _added(session: MagicMock, model: type) -> list:
+        """
+        Collect the rows of one model passed to ``session.add_all``.
+
+        :param session: Mocked session.
+        :param model: SQLAlchemy model class to collect.
+        :return: Rows of ``model`` passed to ``add_all``.
+        """
+        return [
+            row
+            for call in session.add_all.call_args_list
+            for row in call.args[0]
+            if isinstance(row, model)
+        ]
+
+    def test_duplicate_lap_fields_coalesced(self, fit_file: Path) -> None:
+        """
+        A lap message with repeated field names adds one row per name, keeps the last
+        value, and warns with the activity id and file name.
+        """
+        lap = self._frame(
+            "lap",
+            [
+                self._field("enhanced_avg_speed", 1.1, "m/s"),
+                self._field("enhanced_max_speed", 2.1, "m/s"),
+                self._field("total_elapsed_time", 300.0, "s"),
+                self._field("enhanced_avg_speed", 1.2, "m/s"),
+                self._field("enhanced_max_speed", 2.2, "m/s"),
+            ],
+        )
+
+        with patch("dags.pipelines.garmin.process.LOGGER") as logger:
+            session = self._process([lap], fit_file)
+
+        rows = self._added(session, ActivityLapMetric)
+        assert {(r.lap_idx, r.name): r.value for r in rows} == {
+            (1, "enhanced_avg_speed"): 1.2,
+            (1, "enhanced_max_speed"): 2.2,
+            (1, "total_elapsed_time"): 300.0,
+        }
+        assert len(rows) == 3
+        warnings = " ".join(str(c.args[0]) for c in logger.warning.call_args_list)
+        assert "Coalesced 2 duplicate lap row(s)" in warnings
+        assert f"activity_id={self.ACTIVITY_ID}" in warnings
+        assert fit_file.name in warnings
+
+    def test_same_field_in_different_laps_kept(self, fit_file: Path) -> None:
+        """
+        The same field name in two lap messages is not a duplicate: both rows stay and
+        no warning is logged.
+        """
+        frames = [
+            self._frame("lap", [self._field("enhanced_avg_speed", 1.1, "m/s")]),
+            self._frame("lap", [self._field("enhanced_avg_speed", 1.3, "m/s")]),
+        ]
+
+        with patch("dags.pipelines.garmin.process.LOGGER") as logger:
+            session = self._process(frames, fit_file)
+
+        rows = self._added(session, ActivityLapMetric)
+        assert sorted((r.lap_idx, r.value) for r in rows) == [(1, 1.1), (2, 1.3)]
+        warnings = " ".join(str(c.args[0]) for c in logger.warning.call_args_list)
+        assert "duplicate lap" not in warnings
+
+    def test_duplicate_split_fields_coalesced(self, fit_file: Path) -> None:
+        """
+        A split message with a repeated field name adds one row, keeps the last value,
+        and warns.
+        """
+        split = self._frame(
+            "split",
+            [
+                self._field("split_type", "run_split"),
+                self._field("total_distance", 1000.0, "m"),
+                self._field("total_distance", 1005.0, "m"),
+            ],
+        )
+
+        with patch("dags.pipelines.garmin.process.LOGGER") as logger:
+            session = self._process([split], fit_file)
+
+        rows = self._added(session, ActivitySplitMetric)
+        assert [(r.split_idx, r.name, r.value) for r in rows] == [
+            (1, "total_distance", 1005.0)
+        ]
+        warnings = " ".join(str(c.args[0]) for c in logger.warning.call_args_list)
+        assert "Coalesced 1 duplicate split row(s)" in warnings
+        assert fit_file.name in warnings
